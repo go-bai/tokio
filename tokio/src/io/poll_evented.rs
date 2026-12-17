@@ -270,6 +270,30 @@ feature! {
             loop {
                 let evt = ready!(self.registration.poll_write_ready(cx))?;
 
+                // Offering the kernel more than it accepts in one call would cut the write
+                // short even when the socket buffer is not full, making the short write
+                // below look like a full buffer. See `MAX_WRITE_CHUNK`.
+                #[cfg(all(
+                    // keep in sync with poll_read
+                    not(mio_unsupported_force_poll_poll),
+                    any(
+                        target_os = "android",
+                        target_os = "illumos",
+                        target_os = "linux",
+                        target_os = "redox",
+                        target_os = "dragonfly",
+                        target_os = "freebsd",
+                        target_os = "ios",
+                        target_os = "macos",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "tvos",
+                        target_os = "visionos",
+                        target_os = "watchos",
+                    )
+                ))]
+                let buf = write_chunk::<MAX_WRITE_CHUNK>(buf);
+
                 match self.io.as_ref().unwrap().write(buf) {
                     Ok(n) => {
                         // if we write only part of our buffer, this is sufficient on unix to show
@@ -322,6 +346,115 @@ feature! {
         {
             use std::io::Write;
             self.registration.poll_write_io(cx, || self.io.as_ref().unwrap().write_vectored(bufs))
+        }
+    }
+
+    /// The largest slice handed to the OS in a single `write`.
+    ///
+    /// Linux caps one `write(2)` at `MAX_RW_COUNT` (`INT_MAX & PAGE_MASK`): 0x7ffff000
+    /// with 4 KiB pages and 0x7fff0000 with 64 KiB pages. A larger write returns early
+    /// with a positive count while the socket is still writable, so the short write in
+    /// `poll_write` no longer means "the socket buffer is full". Clearing readiness on it
+    /// then waits for an edge the selector will never deliver, and the write stalls for
+    /// good. Offering at most this many bytes keeps that assumption true.
+    ///
+    /// This is not a message size limit: a short write is always allowed, and the caller
+    /// writes the remainder.
+    #[cfg(all(
+        // keep in sync with poll_write
+        not(mio_unsupported_force_poll_poll),
+        any(
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "linux",
+            target_os = "redox",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )
+    ))]
+    const MAX_WRITE_CHUNK: usize = 1 << 30;
+
+    /// Returns the prefix of `buf` that a single `write` may offer the OS.
+    ///
+    /// `LIMIT` is a const parameter rather than [`MAX_WRITE_CHUNK`] so tests can
+    /// exercise the split without allocating a buffer near the real limit.
+    #[cfg(all(
+        // keep in sync with poll_write
+        not(mio_unsupported_force_poll_poll),
+        any(
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "linux",
+            target_os = "redox",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )
+    ))]
+    #[inline]
+    fn write_chunk<const LIMIT: usize>(buf: &[u8]) -> &[u8] {
+        &buf[..buf.len().min(LIMIT)]
+    }
+
+    #[cfg(all(
+        test,
+        // keep in sync with poll_write
+        not(mio_unsupported_force_poll_poll),
+        any(
+            target_os = "android",
+            target_os = "illumos",
+            target_os = "linux",
+            target_os = "redox",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )
+    ))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_oversized_buffer_is_offered_only_up_to_the_limit() {
+            let buf = [7u8; 8];
+
+            assert_eq!(write_chunk::<4>(&buf), &[7u8; 4]);
+            assert_eq!(write_chunk::<1>(&buf), &[7u8; 1]);
+        }
+
+        #[test]
+        fn a_buffer_at_or_below_the_limit_is_offered_whole() {
+            let buf = [7u8; 8];
+
+            assert_eq!(write_chunk::<8>(&buf), &buf[..]);
+            assert_eq!(write_chunk::<9>(&buf), &buf[..]);
+            assert_eq!(write_chunk::<MAX_WRITE_CHUNK>(&buf), &buf[..]);
+            assert_eq!(write_chunk::<MAX_WRITE_CHUNK>(&[]), &[] as &[u8]);
+        }
+
+        #[test]
+        fn the_chunk_limit_stays_below_max_rw_count() {
+            // MAX_RW_COUNT is `INT_MAX & PAGE_MASK`, i.e. 0x7fff0000 with 64 KiB pages.
+            // Handing the kernel more than that is what makes a short write ambiguous.
+            assert!(MAX_WRITE_CHUNK <= 0x7fff0000);
         }
     }
 }
